@@ -443,7 +443,7 @@ export function setup(ctx) {
     showToast(`🔗 [${modelName}] 프리셋 · 요약 자동 전환 중...`, 2200);
 
     try {
-      const profiles = (await ctx.connections?.list()) || [];
+      const profiles = (await ctx.connections?.list().catch(() => [])) || [];
       const status = [];
       const openedByUs = await ensureSettingsModalOpen();
 
@@ -488,7 +488,7 @@ export function setup(ctx) {
   async function watchConnectionChange() {
     if (isApplying) return;
     try {
-      const active = await ctx.connections?.getActive?.();
+      const active = await ctx.connections?.getActive?.().catch(() => null);
       const curId = active?.id || "";
       if (!curId) return;
 
@@ -567,8 +567,8 @@ export function setup(ctx) {
         touch-action: manipulation;
         transition: background 0.15s;
       }
-      #spindle-ml-btn:hover {
-        background: rgba(255, 255, 255, 0.08);
+      #spindle-ml-btn:active {
+        background: rgba(139, 92, 246, 0.25);
       }
       #spindle-ml-card-btn {
         margin-left: 8px;
@@ -581,12 +581,13 @@ export function setup(ctx) {
         font-weight: 700;
         cursor: pointer;
         vertical-align: middle;
+        touch-action: manipulation;
       }
       #spindle-ml-overlay {
         position: fixed !important;
         inset: 0 !important;
-        z-index: 2147483646 !important;
-        background: rgba(10, 10, 14, 0.8) !important;
+        z-index: 2147483647 !important;
+        background: rgba(10, 10, 14, 0.82) !important;
         backdrop-filter: blur(6px) !important;
         display: none;
         align-items: center;
@@ -669,7 +670,7 @@ export function setup(ctx) {
       <div id="spindle-ml-modal">
         <div style="display:flex; justify-content:space-between; align-items:center;">
           <span style="font-size:16px; font-weight:700;">🔗 연결 모델별 프리셋 · 요약 연동</span>
-          <button type="button" id="sml-close-btn" style="background:transparent; border:none; color:#9ca3af; font-size:20px; cursor:pointer;">✕</button>
+          <button type="button" id="sml-close-btn" style="background:transparent; border:none; color:#9ca3af; font-size:20px; cursor:pointer; padding:4px 8px;">✕</button>
         </div>
 
         <div style="font-size:12px; color:#9ca3af; line-height:1.45;">
@@ -678,13 +679,17 @@ export function setup(ctx) {
 
         <div class="sml-box">
           <span class="sml-lbl">1. 대상 대화 모델 프로필</span>
-          <select class="sml-select" id="sml-target-profile"></select>
+          <select class="sml-select" id="sml-target-profile">
+            <option value="">불러오는 중...</option>
+          </select>
 
           <span class="sml-lbl">2. 연동할 Loom 프리셋 이름 (일부만 적어도 일치)</span>
           <input class="sml-input" id="sml-preset-name" placeholder="예: 커스텀 프리셋" />
 
           <span class="sml-lbl">3. 연동할 요약 전용 연결 프로필</span>
-          <select class="sml-select" id="sml-sum-profile"></select>
+          <select class="sml-select" id="sml-sum-profile">
+            <option value="">불러오는 중...</option>
+          </select>
 
           <button type="button" class="sml-btn" id="sml-save-rule" style="margin-top:3px;">
             💾 이 모델 연동 규칙 저장
@@ -765,13 +770,13 @@ export function setup(ctx) {
       map[targetId] = { presetName, summaryProfileId };
       saveMap(map);
 
-      const profiles = (await ctx.connections?.list()) || [];
+      const profiles = (await ctx.connections?.list().catch(() => [])) || [];
       renderList(profiles);
       showToast("💾 연동 규칙이 저장되었습니다!");
     });
 
     overlay._refresh = async () => {
-      const profiles = (await ctx.connections?.list()) || [];
+      const profiles = (await ctx.connections?.list().catch(() => [])) || [];
       const active = await ctx.connections?.getActive?.().catch(() => null);
 
       const buildOptions = (selectedId, emptyLabel) => {
@@ -783,7 +788,7 @@ export function setup(ctx) {
         return html;
       };
 
-      const defaultTarget = active?.id || "";
+      const defaultTarget = active?.id || (profiles[0]?.id || "");
       targetSelect.innerHTML = buildOptions(defaultTarget, "-- 대상 대화 모델 선택 --");
       const existingRule = loadMap()[defaultTarget];
       presetInput.value = existingRule?.presetName || "";
@@ -792,14 +797,17 @@ export function setup(ctx) {
     };
   }
 
-  async function openModal() {
+  // 모달창부터 즉시 화면에 표시한 뒤 비동기로 데이터 채움
+  function openModal() {
+    injectStyles();
     ensureModal();
     const overlay = document.getElementById("spindle-ml-overlay");
-    await overlay._refresh?.();
-    overlay.style.display = "flex";
+    if (overlay) {
+      overlay.style.display = "flex";
+      void overlay._refresh?.();
+    }
   }
 
-  // 확장 관리 탭 카드 안에도 설정창 바로가기 버튼 삽입
   function injectIntoExtensionCard() {
     if (document.getElementById("spindle-ml-card-btn")) return;
     const titleLeaf = Array.from(document.querySelectorAll("*")).find((el) => {
@@ -813,11 +821,13 @@ export function setup(ctx) {
     cardBtn.id = "spindle-ml-card-btn";
     cardBtn.type = "button";
     cardBtn.textContent = "⚙️ 모델별 연동 설정";
-    cardBtn.addEventListener("click", (e) => {
+    const handler = (e) => {
       e.preventDefault();
       e.stopPropagation();
-      void openModal();
-    });
+      openModal();
+    };
+    cardBtn.addEventListener("click", handler);
+    cardBtn.addEventListener("touchend", handler);
     titleLeaf.parentElement.appendChild(cardBtn);
   }
 
@@ -893,11 +903,13 @@ export function setup(ctx) {
       </svg>
     `;
 
-    btn.addEventListener("click", (e) => {
+    const openHandler = (e) => {
       e.preventDefault();
       e.stopPropagation();
-      void openModal();
-    });
+      openModal();
+    };
+    btn.addEventListener("click", openHandler);
+    btn.addEventListener("touchend", openHandler);
 
     parent.insertBefore(btn, anchorNode);
   }
@@ -913,8 +925,6 @@ export function setup(ctx) {
   }, 450);
 
   document.addEventListener("click", onUserSelectCard, true);
-  document.addEventListener("touchend", onUserSelectCard, true);
-  document.addEventListener("pointerdown", onUserSelectCard, true);
   injectIntoTopHeader();
   observer.observe(document.body, { childList: true, subtree: true });
 
@@ -922,8 +932,6 @@ export function setup(ctx) {
     clearTimeout(timer);
     clearInterval(pollTimer);
     document.removeEventListener("click", onUserSelectCard, true);
-    document.removeEventListener("touchend", onUserSelectCard, true);
-    document.removeEventListener("pointerdown", onUserSelectCard, true);
     observer.disconnect();
     document.getElementById("spindle-ml-btn")?.remove();
     document.getElementById("spindle-ml-card-btn")?.remove();
