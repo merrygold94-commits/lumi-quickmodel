@@ -243,7 +243,7 @@ export function setup(ctx) {
         }
         await sleep(80);
         triggerNativeTap(btn);
-        await sleep(340);
+        await sleep(360);
         return true;
       }
     }
@@ -292,7 +292,7 @@ export function setup(ctx) {
     return false;
   }
 
-  // 1) Loom 프리셋 전환 (네이티브 <select> 및 "(블록 N개)" 커스텀 드롭다운 모두 지원)
+  // 1) Loom 프리셋 전환 ("블록" 옵션이 포함된 프리셋 <select>를 정확히 타겟팅 + 폴백)
   async function switchLoomPreset(presetName) {
     if (!presetName || !presetName.trim()) return null;
     const tabOk = await clickSettingsTopTab("프리셋");
@@ -300,20 +300,40 @@ export function setup(ctx) {
 
     const kw = norm(presetName);
 
-    // 1순위: <select> 스캔
-    const selects = Array.from(document.querySelectorAll("select")).filter(
-      (s) => !s.closest("#spindle-ml-overlay")
-    );
-    for (const sel of selects) {
-      const opt = Array.from(sel.options).find((o) => norm(o.text).includes(kw));
-      if (opt) {
-        setReactSelectValue(sel, opt.value);
-        await sleep(250);
-        return true;
+    // 탭 렌더링 대기 (최대 1초 동안 프리셋 <select> 출현 감시)
+    for (let i = 0; i < 8; i++) {
+      const selects = Array.from(document.querySelectorAll("select")).filter(
+        (s) => !s.closest("#spindle-ml-overlay")
+      );
+
+      // 1순위: 옵션에 "(블록 N개)" 패턴이 있는 프리셋 전용 <select> 우선
+      for (const sel of selects) {
+        const opts = Array.from(sel.options);
+        const isPresetSelect = opts.some((o) => /\(블록\s*\d+개\)/.test(o.text || ""));
+        if (isPresetSelect) {
+          const targetOpt = opts.find((o) => norm(o.text).includes(kw));
+          if (targetOpt) {
+            setReactSelectValue(sel, targetOpt.value);
+            await sleep(250);
+            return true;
+          }
+        }
       }
+
+      // 2순위: 일반 <select> 중 키워드 일치 옵션
+      for (const sel of selects) {
+        const targetOpt = Array.from(sel.options).find((o) => norm(o.text).includes(kw));
+        if (targetOpt) {
+          setReactSelectValue(sel, targetOpt.value);
+          await sleep(250);
+          return true;
+        }
+      }
+
+      await sleep(120);
     }
 
-    // 2순위: "(블록 N개)" 버튼 클릭 후 목록에서 선택
+    // 3순위: 커스텀 드롭다운 폴백
     const blockLeaf = Array.from(document.querySelectorAll("*")).find((el) => {
       if (el.closest("#spindle-ml-overlay")) return false;
       if (el.children.length > 1) return false;
@@ -331,21 +351,6 @@ export function setup(ctx) {
     const beforeNodes = new Set(document.querySelectorAll("*"));
     triggerNativeTap(trigger);
     await sleep(280);
-
-    if (document.querySelectorAll("*").length === beforeNodes.size) {
-      const innerSvg = trigger.querySelector("svg") || blockLeaf;
-      triggerNativeTap(innerSvg);
-      await sleep(240);
-    }
-
-    if (document.querySelectorAll("*").length === beforeNodes.size) {
-      trigger.focus?.();
-      for (const key of ["Enter", " ", "ArrowDown"]) {
-        trigger.dispatchEvent(new KeyboardEvent("keydown", { key, code: key === " " ? "Space" : key, bubbles: true }));
-        await sleep(140);
-        if (document.querySelectorAll("*").length > beforeNodes.size) break;
-      }
-    }
 
     return await pickFromOpenedSheet([presetName], beforeNodes, trigger);
   }
