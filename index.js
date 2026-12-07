@@ -8,6 +8,7 @@ export function setup(ctx) {
   const MAP_KEY = "spindle_model_auto_linker_v1";
   let isApplying = false;
   let lastProfileId = "";
+  let lastTriggerTime = 0;
 
   function loadMap() {
     try {
@@ -438,6 +439,7 @@ export function setup(ctx) {
     if (!rule || (!rule.presetName && !rule.summaryProfileId)) return;
     if (isApplying) return;
     isApplying = true;
+    lastTriggerTime = Date.now();
     showToast(`🔗 [${modelName}] 프리셋 · 요약 자동 전환 중...`, 2200);
 
     try {
@@ -483,7 +485,6 @@ export function setup(ctx) {
     }
   }
 
-  // 1) Spindle Connections API 폴링 감지
   async function watchConnectionChange() {
     if (isApplying) return;
     try {
@@ -499,6 +500,8 @@ export function setup(ctx) {
       if (curId === lastProfileId) return;
       lastProfileId = curId;
 
+      if (Date.now() - lastTriggerTime < 2000) return;
+
       const map = loadMap();
       const rule = map[curId];
       if (!rule || (!rule.presetName && !rule.summaryProfileId)) return;
@@ -507,34 +510,35 @@ export function setup(ctx) {
     } catch (_) {}
   }
 
-  // 2) 하단 툴바 연결 목록 팝업에서 사용자가 프로필 카드를 직접 터치했을 때 즉시 감지
-  const onDocumentPointerDown = async (e) => {
+  const onUserSelectCard = async (e) => {
     if (isApplying) return;
+    if (Date.now() - lastTriggerTime < 1500) return;
     const target = e.target;
-    if (!target || target.closest("#spindle-ml-overlay, #spindle-ml-btn, #spindle-ps-overlay")) return;
+    if (!target || target.closest("#spindle-ml-overlay, #spindle-ml-btn, #spindle-ml-card-btn, #spindle-ps-overlay")) return;
 
     const map = loadMap();
     const entries = Object.entries(map);
     if (entries.length === 0) return;
 
-    // 클릭된 카드 주변 텍스트 확인 (예: "gemini 4 argon" + "openrouter / google/gemini-4-argon")
     let box = target;
-    for (let i = 0; i < 5 && box && box !== document.body; i++) {
+    for (let i = 0; i < 6 && box && box !== document.body; i++) {
       const txt = norm(box.innerText || box.textContent || "");
-      if (txt.includes("openrouter") || txt.includes("google") || txt.includes("anthropic") || txt.includes("openai")) {
+      if (txt.length > 5 && txt.length < 180) {
         const profiles = (await ctx.connections?.list().catch(() => [])) || [];
         for (const [profId, rule] of entries) {
           const p = profiles.find((x) => x.id === profId);
           if (!p) continue;
-          if (txt.includes(norm(p.name)) && txt.includes(norm(p.model))) {
+          const nameMatch = txt.includes(norm(p.name));
+          const modelMatch = p.model && txt.includes(norm(p.model));
+          if (nameMatch && modelMatch) {
             lastProfileId = profId;
+            lastTriggerTime = Date.now();
             setTimeout(() => {
               void applyRuleForModel(p.name, rule);
-            }, 350);
+            }, 400);
             return;
           }
         }
-        break;
       }
       box = box.parentElement;
     }
@@ -565,6 +569,18 @@ export function setup(ctx) {
       }
       #spindle-ml-btn:hover {
         background: rgba(255, 255, 255, 0.08);
+      }
+      #spindle-ml-card-btn {
+        margin-left: 8px;
+        background: rgba(139, 92, 246, 0.25);
+        border: 1px solid rgba(139, 92, 246, 0.55);
+        color: #ddd6fe;
+        border-radius: 8px;
+        padding: 4px 9px;
+        font-size: 11.5px;
+        font-weight: 700;
+        cursor: pointer;
+        vertical-align: middle;
       }
       #spindle-ml-overlay {
         position: fixed !important;
@@ -657,7 +673,7 @@ export function setup(ctx) {
         </div>
 
         <div style="font-size:12px; color:#9ca3af; line-height:1.45;">
-          최초 1회 규칙을 저장해 두면, 이후 <b>채팅창 하단 툴바(🔗)에서 대화 모델을 바꾸기만 해도</b> 프리셋과 요약 모델이 자동으로 따라 바뀝니다.
+          아래에서 모델별 규칙을 저장해 두면, 이후 <b>채팅창 하단 툴바에서 대화 모델을 바꾸기만 해도</b> 프리셋과 요약 모델이 자동으로 함께 바뀝니다.
         </div>
 
         <div class="sml-box">
@@ -783,8 +799,31 @@ export function setup(ctx) {
     overlay.style.display = "flex";
   }
 
+  // 확장 관리 탭 카드 안에도 설정창 바로가기 버튼 삽입
+  function injectIntoExtensionCard() {
+    if (document.getElementById("spindle-ml-card-btn")) return;
+    const titleLeaf = Array.from(document.querySelectorAll("*")).find((el) => {
+      if (el.closest("#spindle-ml-overlay")) return false;
+      if (el.children.length > 0) return false;
+      return (el.textContent || "").trim() === "Spindle Model Auto Linker";
+    });
+    if (!titleLeaf || !titleLeaf.parentElement) return;
+
+    const cardBtn = document.createElement("button");
+    cardBtn.id = "spindle-ml-card-btn";
+    cardBtn.type = "button";
+    cardBtn.textContent = "⚙️ 모델별 연동 설정";
+    cardBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      void openModal();
+    });
+    titleLeaf.parentElement.appendChild(cardBtn);
+  }
+
   function injectIntoTopHeader() {
     injectStyles();
+    injectIntoExtensionCard();
 
     const existingBtn = document.getElementById("spindle-ml-btn");
     if (existingBtn) {
@@ -871,18 +910,23 @@ export function setup(ctx) {
 
   const pollTimer = setInterval(() => {
     void watchConnectionChange();
-  }, 500);
+  }, 450);
 
-  document.addEventListener("pointerdown", onDocumentPointerDown, true);
+  document.addEventListener("click", onUserSelectCard, true);
+  document.addEventListener("touchend", onUserSelectCard, true);
+  document.addEventListener("pointerdown", onUserSelectCard, true);
   injectIntoTopHeader();
   observer.observe(document.body, { childList: true, subtree: true });
 
   window.__spindleModelLinkerCleanup = () => {
     clearTimeout(timer);
     clearInterval(pollTimer);
-    document.removeEventListener("pointerdown", onDocumentPointerDown, true);
+    document.removeEventListener("click", onUserSelectCard, true);
+    document.removeEventListener("touchend", onUserSelectCard, true);
+    document.removeEventListener("pointerdown", onUserSelectCard, true);
     observer.disconnect();
     document.getElementById("spindle-ml-btn")?.remove();
+    document.getElementById("spindle-ml-card-btn")?.remove();
     document.getElementById("spindle-ml-overlay")?.remove();
     document.getElementById("spindle-ml-style")?.remove();
     document.getElementById("spindle-ml-toast")?.remove();
