@@ -5,9 +5,10 @@ export function setup(ctx) {
     } catch (_) {}
   }
 
-  const MAP_KEY = "spindle_model_auto_linker_v1";
+  const MAP_KEY = "spindle_model_auto_linker_v2";
+  const CACHE_PROFILES_KEY = "spindle_model_linker_profiles_cache";
   let isApplying = false;
-  let lastProfileId = "";
+  let lastProfileKey = "";
   let lastTriggerTime = 0;
 
   function loadMap() {
@@ -50,6 +51,69 @@ export function setup(ctx) {
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const norm = (s) => (s || "").replace(/\s+/g, "").toLowerCase();
+
+  // 타임아웃 포함 프로필 목록 조회 (API 대기 멈춤 방지 + 로컬 캐시/스토리지 폴백)
+  async function getProfilesSafe() {
+    let apiList = null;
+    if (typeof ctx.connections?.list === "function") {
+      try {
+        apiList = await Promise.race([
+          ctx.connections.list(),
+          new Promise((resolve) => setTimeout(() => resolve(null), 1200))
+        ]);
+      } catch (_) {}
+    }
+
+    if (Array.isArray(apiList) && apiList.length > 0) {
+      try {
+        localStorage.setItem(CACHE_PROFILES_KEY, JSON.stringify(apiList));
+      } catch (_) {}
+      return apiList;
+    }
+
+    // 폴백 1: 캐시된 목록
+    try {
+      const cached = JSON.parse(localStorage.getItem(CACHE_PROFILES_KEY) || "[]");
+      if (Array.isArray(cached) && cached.length > 0) return cached;
+    } catch (_) {}
+
+    // 폴백 2: localStorage 내 연결 프로필 스캔
+    const scanned = [];
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        const raw = localStorage.getItem(k);
+        if (!raw || (!raw.includes("openrouter") && !raw.includes("gemini") && !raw.includes("claude"))) continue;
+        const parsed = JSON.parse(raw);
+        const arr = Array.isArray(parsed) ? parsed : (parsed?.profiles || parsed?.connections || []);
+        if (Array.isArray(arr)) {
+          arr.forEach((item) => {
+            if (item && item.name && !scanned.some((x) => x.name === item.name)) {
+              scanned.push({
+                id: item.id || item.name,
+                name: item.name,
+                model: item.model || item.modelId || ""
+              });
+            }
+          });
+        }
+      }
+    } catch (_) {}
+
+    return scanned;
+  }
+
+  async function getActiveProfileSafe() {
+    if (typeof ctx.connections?.getActive === "function") {
+      try {
+        return await Promise.race([
+          ctx.connections.getActive(),
+          new Promise((resolve) => setTimeout(() => resolve(null), 800))
+        ]);
+      } catch (_) {}
+    }
+    return null;
+  }
 
   function setReactSelectValue(sel, value) {
     if (!sel) return false;
@@ -436,14 +500,13 @@ export function setup(ctx) {
   }
 
   async function applyRuleForModel(modelName, rule) {
-    if (!rule || (!rule.presetName && !rule.summaryProfileId)) return;
+    if (!rule || (!rule.presetName && !rule.summaryProfileName)) return;
     if (isApplying) return;
     isApplying = true;
     lastTriggerTime = Date.now();
     showToast(`🔗 [${modelName}] 프리셋 · 요약 자동 전환 중...`, 2200);
 
     try {
-      const profiles = (await ctx.connections?.list().catch(() => [])) || [];
       const status = [];
       const openedByUs = await ensureSettingsModalOpen();
 
@@ -452,12 +515,9 @@ export function setup(ctx) {
         status.push(`프리셋:${okPreset ? rule.presetName : "실패"}`);
       }
 
-      if (rule.summaryProfileId) {
-        const sumTarget = profiles.find((p) => p.id === rule.summaryProfileId);
-        if (sumTarget) {
-          const okSum = await switchSummaryProfile(sumTarget.name, sumTarget.model);
-          status.push(`요약:${okSum ? sumTarget.name : "실패"}`);
-        }
+      if (rule.summaryProfileName) {
+        const okSum = await switchSummaryProfile(rule.summaryProfileName, rule.summaryProfileModel || "");
+        status.push(`요약:${okSum ? rule.summaryProfileName : "실패"}`);
       }
 
       if (openedByUs) {
@@ -485,56 +545,56 @@ export function setup(ctx) {
     }
   }
 
+  // API 폴링 감지
   async function watchConnectionChange() {
     if (isApplying) return;
     try {
-      const active = await ctx.connections?.getActive?.().catch(() => null);
-      const curId = active?.id || "";
-      if (!curId) return;
+      const active = await getActiveProfileSafe();
+      const curKey = norm(active?.name || active?.id || "");
+      if (!curKey) return;
 
-      if (!lastProfileId) {
-        lastProfileId = curId;
+      if (!lastProfileKey) {
+        lastProfileKey = curKey;
         return;
       }
 
-      if (curId === lastProfileId) return;
-      lastProfileId = curId;
+      if (curKey === lastProfileKey) return;
+      lastProfileKey = curKey;
 
       if (Date.now() - lastTriggerTime < 2000) return;
 
       const map = loadMap();
-      const rule = map[curId];
-      if (!rule || (!rule.presetName && !rule.summaryProfileId)) return;
+      const matchedEntry = Object.values(map).find((r) => norm(r.targetName) === curKey);
+      if (!matchedEntry) return;
 
-      await applyRuleForModel(active?.name || "선택 모델", rule);
+      await applyRuleForModel(active?.name || "선택 모델", matchedEntry);
     } catch (_) {}
   }
 
-  const onUserSelectCard = async (e) => {
+  // 하단 툴바 연결 목록 카드 클릭 즉시 감지
+  const onUserSelectCard = (e) => {
     if (isApplying) return;
     if (Date.now() - lastTriggerTime < 1500) return;
     const target = e.target;
     if (!target || target.closest("#spindle-ml-overlay, #spindle-ml-btn, #spindle-ml-card-btn, #spindle-ps-overlay")) return;
 
     const map = loadMap();
-    const entries = Object.entries(map);
-    if (entries.length === 0) return;
+    const rules = Object.values(map);
+    if (rules.length === 0) return;
 
     let box = target;
     for (let i = 0; i < 6 && box && box !== document.body; i++) {
       const txt = norm(box.innerText || box.textContent || "");
       if (txt.length > 5 && txt.length < 180) {
-        const profiles = (await ctx.connections?.list().catch(() => [])) || [];
-        for (const [profId, rule] of entries) {
-          const p = profiles.find((x) => x.id === profId);
-          if (!p) continue;
-          const nameMatch = txt.includes(norm(p.name));
-          const modelMatch = p.model && txt.includes(norm(p.model));
+        for (const rule of rules) {
+          if (!rule.targetName) continue;
+          const nameMatch = txt.includes(norm(rule.targetName));
+          const modelMatch = !rule.targetModel || txt.includes(norm(rule.targetModel));
           if (nameMatch && modelMatch) {
-            lastProfileId = profId;
+            lastProfileKey = norm(rule.targetName);
             lastTriggerTime = Date.now();
             setTimeout(() => {
-              void applyRuleForModel(p.name, rule);
+              void applyRuleForModel(rule.targetName, rule);
             }, 400);
             return;
           }
@@ -679,17 +739,15 @@ export function setup(ctx) {
 
         <div class="sml-box">
           <span class="sml-lbl">1. 대상 대화 모델 프로필</span>
-          <select class="sml-select" id="sml-target-profile">
-            <option value="">불러오는 중...</option>
-          </select>
+          <select class="sml-select" id="sml-target-select"></select>
+          <input class="sml-input" id="sml-target-manual" placeholder="목록에 없으면 모델 이름 직접 입력 (예: gemini 4 argon)" style="display:none;" />
 
           <span class="sml-lbl">2. 연동할 Loom 프리셋 이름 (일부만 적어도 일치)</span>
           <input class="sml-input" id="sml-preset-name" placeholder="예: 커스텀 프리셋" />
 
           <span class="sml-lbl">3. 연동할 요약 전용 연결 프로필</span>
-          <select class="sml-select" id="sml-sum-profile">
-            <option value="">불러오는 중...</option>
-          </select>
+          <select class="sml-select" id="sml-sum-select"></select>
+          <input class="sml-input" id="sml-sum-manual" placeholder="목록에 없으면 요약 모델 이름 직접 입력 (예: gemini 3.7 flash)" style="display:none;" />
 
           <button type="button" class="sml-btn" id="sml-save-rule" style="margin-top:3px;">
             💾 이 모델 연동 규칙 저장
@@ -711,17 +769,27 @@ export function setup(ctx) {
       overlay.style.display = "none";
     });
 
-    const targetSelect = overlay.querySelector("#sml-target-profile");
+    const targetSelect = overlay.querySelector("#sml-target-select");
+    const targetManual = overlay.querySelector("#sml-target-manual");
     const presetInput = overlay.querySelector("#sml-preset-name");
-    const sumSelect = overlay.querySelector("#sml-sum-profile");
+    const sumSelect = overlay.querySelector("#sml-sum-select");
+    const sumManual = overlay.querySelector("#sml-sum-manual");
 
     targetSelect.addEventListener("change", () => {
-      const rule = loadMap()[targetSelect.value];
-      presetInput.value = rule?.presetName || "";
-      sumSelect.value = rule?.summaryProfileId || "";
+      targetManual.style.display = targetSelect.value === "__MANUAL__" ? "block" : "none";
+      const key = norm(targetSelect.value);
+      const rule = loadMap()[key];
+      if (rule) {
+        presetInput.value = rule.presetName || "";
+        sumSelect.value = rule.summaryProfileName || "";
+      }
     });
 
-    const renderList = (profiles) => {
+    sumSelect.addEventListener("change", () => {
+      sumManual.style.display = sumSelect.value === "__MANUAL__" ? "block" : "none";
+    });
+
+    const renderList = () => {
       const box = overlay.querySelector("#sml-rule-list");
       const map = loadMap();
       const entries = Object.entries(map);
@@ -730,74 +798,84 @@ export function setup(ctx) {
         return;
       }
       box.innerHTML = "";
-      entries.forEach(([profId, rule]) => {
-        const pObj = profiles.find((p) => p.id === profId);
-        const sObj = profiles.find((p) => p.id === rule.summaryProfileId);
+      entries.forEach(([key, rule]) => {
         const row = document.createElement("div");
         row.className = "sml-row";
         row.innerHTML = `
           <div style="display:flex; flex-direction:column; gap:2px; min-width:0;">
-            <span style="font-weight:700; color:#ddd6fe;">${pObj?.name || profId.slice(0, 8)}</span>
-            <span style="font-size:11px; color:#9ca3af;">프리셋: ${rule.presetName || "변경안함"} · 요약: ${sObj?.name || "변경안함"}</span>
+            <span style="font-weight:700; color:#ddd6fe;">${rule.targetName}</span>
+            <span style="font-size:11px; color:#9ca3af;">프리셋: ${rule.presetName || "변경안함"} · 요약: ${rule.summaryProfileName || "변경안함"}</span>
           </div>
           <button type="button" class="sml-del-rule" style="border:none; background:rgba(255,255,255,0.08); color:#9ca3af; border-radius:6px; padding:4px 8px; font-size:11px; cursor:pointer; flex-shrink:0;">✕</button>
         `;
         row.querySelector(".sml-del-rule").addEventListener("click", () => {
           const cur = loadMap();
-          delete cur[profId];
+          delete cur[key];
           saveMap(cur);
-          renderList(profiles);
+          renderList();
         });
         box.appendChild(row);
       });
     };
 
-    overlay.querySelector("#sml-save-rule").addEventListener("click", async () => {
-      const targetId = targetSelect.value;
+    overlay.querySelector("#sml-save-rule").addEventListener("click", () => {
+      const targetName = targetSelect.value === "__MANUAL__" ? targetManual.value.trim() : targetSelect.value.trim();
       const presetName = presetInput.value.trim();
-      const summaryProfileId = sumSelect.value;
+      const summaryProfileName = sumSelect.value === "__MANUAL__" ? sumManual.value.trim() : sumSelect.value.trim();
 
-      if (!targetId) {
-        showToast("대상 대화 모델을 먼저 선택해 주세요.");
+      if (!targetName) {
+        showToast("대상 대화 모델을 선택하거나 입력해 주세요.");
         return;
       }
-      if (!presetName && !summaryProfileId) {
+      if (!presetName && !summaryProfileName) {
         showToast("연동할 프리셋 이름이나 요약 모델 중 하나 이상 입력해 주세요.");
         return;
       }
 
-      const map = loadMap();
-      map[targetId] = { presetName, summaryProfileId };
-      saveMap(map);
+      const profiles = JSON.parse(localStorage.getItem(CACHE_PROFILES_KEY) || "[]");
+      const targetObj = profiles.find((p) => p.name === targetName);
+      const sumObj = profiles.find((p) => p.name === summaryProfileName);
 
-      const profiles = (await ctx.connections?.list().catch(() => [])) || [];
-      renderList(profiles);
+      const map = loadMap();
+      map[norm(targetName)] = {
+        targetName,
+        targetModel: targetObj?.model || "",
+        presetName,
+        summaryProfileName,
+        summaryProfileModel: sumObj?.model || ""
+      };
+      saveMap(map);
+      renderList();
       showToast("💾 연동 규칙이 저장되었습니다!");
     });
 
     overlay._refresh = async () => {
-      const profiles = (await ctx.connections?.list().catch(() => [])) || [];
-      const active = await ctx.connections?.getActive?.().catch(() => null);
+      const profiles = await getProfilesSafe();
+      const active = await getActiveProfileSafe();
 
-      const buildOptions = (selectedId, emptyLabel) => {
+      const buildOptions = (selectedName, emptyLabel) => {
         let html = `<option value="">${emptyLabel}</option>`;
         profiles.forEach((p) => {
-          const sel = p.id === selectedId ? "selected" : "";
-          html += `<option value="${p.id}" ${sel}>${p.name} (${p.model})</option>`;
+          const sel = p.name === selectedName ? "selected" : "";
+          html += `<option value="${p.name}" ${sel}>${p.name}${p.model ? ` (${p.model})` : ""}</option>`;
         });
+        html += `<option value="__MANUAL__">✏️ 직접 이름 입력하기...</option>`;
         return html;
       };
 
-      const defaultTarget = active?.id || (profiles[0]?.id || "");
+      const defaultTarget = active?.name || (profiles[0]?.name || "");
       targetSelect.innerHTML = buildOptions(defaultTarget, "-- 대상 대화 모델 선택 --");
-      const existingRule = loadMap()[defaultTarget];
+      targetManual.style.display = profiles.length === 0 ? "block" : "none";
+      if (profiles.length === 0) targetSelect.value = "__MANUAL__";
+
+      const existingRule = loadMap()[norm(defaultTarget)];
       presetInput.value = existingRule?.presetName || "";
-      sumSelect.innerHTML = buildOptions(existingRule?.summaryProfileId || "", "-- 연동할 요약 모델 선택 --");
-      renderList(profiles);
+      sumSelect.innerHTML = buildOptions(existingRule?.summaryProfileName || "", "-- 연동할 요약 모델 선택 --");
+      sumManual.style.display = "none";
+      renderList();
     };
   }
 
-  // 모달창부터 즉시 화면에 표시한 뒤 비동기로 데이터 채움
   function openModal() {
     injectStyles();
     ensureModal();
