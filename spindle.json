@@ -1,0 +1,11 @@
+{
+  "version": "1.0.0",
+  "name": "Spindle Model Auto Linker",
+  "identifier": "spindle_model_auto_linker",
+  "author": "User",
+  "description": "대화 연결 모델 변경 시 지정된 Loom 프리셋 + 요약 모델 자동 전환 확장",
+  "permissions": [
+    "generation"
+  ],
+  "entry_frontend": "index.js"
+}
