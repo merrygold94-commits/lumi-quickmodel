@@ -52,7 +52,6 @@ export function setup(ctx) {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const norm = (s) => (s || "").replace(/\s+/g, "").toLowerCase();
 
-  // 타임아웃 포함 프로필 목록 조회 (API 대기 멈춤 방지 + 로컬 캐시/스토리지 폴백)
   async function getProfilesSafe() {
     let apiList = null;
     if (typeof ctx.connections?.list === "function") {
@@ -71,13 +70,11 @@ export function setup(ctx) {
       return apiList;
     }
 
-    // 폴백 1: 캐시된 목록
     try {
       const cached = JSON.parse(localStorage.getItem(CACHE_PROFILES_KEY) || "[]");
       if (Array.isArray(cached) && cached.length > 0) return cached;
     } catch (_) {}
 
-    // 폴백 2: localStorage 내 연결 프로필 스캔
     const scanned = [];
     try {
       for (let i = 0; i < localStorage.length; i++) {
@@ -115,23 +112,43 @@ export function setup(ctx) {
     return null;
   }
 
+  function getReactProps(el) {
+    if (!el) return null;
+    const pk = Object.keys(el).find((k) => k.startsWith("__reactProps$"));
+    return pk ? el[pk] : null;
+  }
+
+  // React _valueTracker 초기화 + 네이티브 change + React onChange 직접 호출
   function setReactSelectValue(sel, value) {
     if (!sel) return false;
+    const lastValue = sel.value;
     const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, "value")?.set;
     if (nativeSetter) {
       nativeSetter.call(sel, value);
     } else {
       sel.value = value;
     }
+
+    if (sel._valueTracker) {
+      sel._valueTracker.setValue(lastValue);
+    }
+
+    const props = getReactProps(sel);
+    if (props && typeof props.onChange === "function") {
+      try {
+        props.onChange({
+          target: sel,
+          currentTarget: sel,
+          type: "change",
+          preventDefault() {},
+          stopPropagation() {}
+        });
+      } catch (_) {}
+    }
+
     sel.dispatchEvent(new Event("input", { bubbles: true }));
     sel.dispatchEvent(new Event("change", { bubbles: true }));
     return true;
-  }
-
-  function getReactProps(el) {
-    if (!el) return null;
-    const pk = Object.keys(el).find((k) => k.startsWith("__reactProps$"));
-    return pk ? el[pk] : null;
   }
 
   function findClickableWrapper(el) {
@@ -308,7 +325,7 @@ export function setup(ctx) {
         }
         await sleep(80);
         triggerNativeTap(btn);
-        await sleep(360);
+        await sleep(380);
         return true;
       }
     }
@@ -329,7 +346,7 @@ export function setup(ctx) {
         );
         if (opt) {
           setReactSelectValue(sel, opt.value);
-          await sleep(220);
+          await sleep(250);
           return true;
         }
       }
@@ -348,7 +365,7 @@ export function setup(ctx) {
       if (leafMatches.length > 0) {
         leafMatches.sort((a, b) => (a.textContent || "").length - (b.textContent || "").length);
         triggerNativeTap(findClickableWrapper(leafMatches[0]));
-        await sleep(320);
+        await sleep(340);
         return true;
       }
 
@@ -357,6 +374,7 @@ export function setup(ctx) {
     return false;
   }
 
+  // Loom 프리셋 전환: React onChange 직접 호출 + 실제 반영 검증 후 다음 단계 이동
   async function switchLoomPreset(presetName) {
     if (!presetName || !presetName.trim()) return null;
     const tabOk = await clickSettingsTopTab("프리셋");
@@ -364,7 +382,7 @@ export function setup(ctx) {
 
     const kw = norm(presetName);
 
-    for (let i = 0; i < 8; i++) {
+    for (let i = 0; i < 10; i++) {
       const selects = Array.from(document.querySelectorAll("select")).filter(
         (s) => !s.closest("#spindle-ml-overlay")
       );
@@ -375,9 +393,22 @@ export function setup(ctx) {
         if (isPresetSelect) {
           const targetOpt = opts.find((o) => norm(o.text).includes(kw));
           if (targetOpt) {
+            if (sel.value === targetOpt.value) return true;
+
             setReactSelectValue(sel, targetOpt.value);
-            await sleep(250);
-            return true;
+
+            // 루미버스가 프리셋 전환 저장을 마칠 때까지 최대 900ms 동안 실제 반영 확인
+            for (let v = 0; v < 6; v++) {
+              await sleep(150);
+              const selectedText = norm(sel.options[sel.selectedIndex]?.text || "");
+              if (sel.value === targetOpt.value && selectedText.includes(kw)) {
+                await sleep(220); // 내부 상태 저장 여유 시간
+                return true;
+              }
+              // React가 첫 이벤트를 놓쳤다면 한 번 더 재전송
+              setReactSelectValue(sel, targetOpt.value);
+            }
+            return sel.value === targetOpt.value;
           }
         }
       }
@@ -386,12 +417,12 @@ export function setup(ctx) {
         const targetOpt = Array.from(sel.options).find((o) => norm(o.text).includes(kw));
         if (targetOpt) {
           setReactSelectValue(sel, targetOpt.value);
-          await sleep(250);
+          await sleep(450);
           return true;
         }
       }
 
-      await sleep(120);
+      await sleep(130);
     }
 
     const blockLeaf = Array.from(document.querySelectorAll("*")).find((el) => {
@@ -410,9 +441,11 @@ export function setup(ctx) {
 
     const beforeNodes = new Set(document.querySelectorAll("*"));
     triggerNativeTap(trigger);
-    await sleep(280);
+    await sleep(300);
 
-    return await pickFromOpenedSheet([presetName], beforeNodes, trigger);
+    const ok = await pickFromOpenedSheet([presetName], beforeNodes, trigger);
+    if (ok) await sleep(350);
+    return ok;
   }
 
   async function switchSummaryProfile(profileName, profileModel) {
@@ -504,7 +537,7 @@ export function setup(ctx) {
     if (isApplying) return;
     isApplying = true;
     lastTriggerTime = Date.now();
-    showToast(`🔗 [${modelName}] 프리셋 · 요약 자동 전환 중...`, 2200);
+    showToast(`🔗 [${modelName}] 프리셋 · 요약 자동 전환 중...`, 2400);
 
     try {
       const status = [];
@@ -545,7 +578,6 @@ export function setup(ctx) {
     }
   }
 
-  // API 폴링 감지
   async function watchConnectionChange() {
     if (isApplying) return;
     try {
@@ -571,7 +603,6 @@ export function setup(ctx) {
     } catch (_) {}
   }
 
-  // 하단 툴바 연결 목록 카드 클릭 즉시 감지
   const onUserSelectCard = (e) => {
     if (isApplying) return;
     if (Date.now() - lastTriggerTime < 1500) return;
