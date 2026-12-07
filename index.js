@@ -292,7 +292,6 @@ export function setup(ctx) {
     return false;
   }
 
-  // 1) Loom 프리셋 전환 ("블록" 옵션이 포함된 프리셋 <select>를 정확히 타겟팅 + 폴백)
   async function switchLoomPreset(presetName) {
     if (!presetName || !presetName.trim()) return null;
     const tabOk = await clickSettingsTopTab("프리셋");
@@ -300,13 +299,11 @@ export function setup(ctx) {
 
     const kw = norm(presetName);
 
-    // 탭 렌더링 대기 (최대 1초 동안 프리셋 <select> 출현 감시)
     for (let i = 0; i < 8; i++) {
       const selects = Array.from(document.querySelectorAll("select")).filter(
         (s) => !s.closest("#spindle-ml-overlay")
       );
 
-      // 1순위: 옵션에 "(블록 N개)" 패턴이 있는 프리셋 전용 <select> 우선
       for (const sel of selects) {
         const opts = Array.from(sel.options);
         const isPresetSelect = opts.some((o) => /\(블록\s*\d+개\)/.test(o.text || ""));
@@ -320,7 +317,6 @@ export function setup(ctx) {
         }
       }
 
-      // 2순위: 일반 <select> 중 키워드 일치 옵션
       for (const sel of selects) {
         const targetOpt = Array.from(sel.options).find((o) => norm(o.text).includes(kw));
         if (targetOpt) {
@@ -333,7 +329,6 @@ export function setup(ctx) {
       await sleep(120);
     }
 
-    // 3순위: 커스텀 드롭다운 폴백
     const blockLeaf = Array.from(document.querySelectorAll("*")).find((el) => {
       if (el.closest("#spindle-ml-overlay")) return false;
       if (el.children.length > 1) return false;
@@ -355,7 +350,6 @@ export function setup(ctx) {
     return await pickFromOpenedSheet([presetName], beforeNodes, trigger);
   }
 
-  // 2) 요약 전용 연결 프로필 전환
   async function switchSummaryProfile(profileName, profileModel) {
     if (!profileName || !profileName.trim()) return null;
     const tabOk = await clickSettingsTopTab("요약");
@@ -442,8 +436,9 @@ export function setup(ctx) {
 
   async function applyRuleForModel(modelName, rule) {
     if (!rule || (!rule.presetName && !rule.summaryProfileId)) return;
+    if (isApplying) return;
     isApplying = true;
-    showToast(`🔗 [${modelName}] 연동 프리셋·요약 적용 중...`, 2200);
+    showToast(`🔗 [${modelName}] 프리셋 · 요약 자동 전환 중...`, 2200);
 
     try {
       const profiles = (await ctx.connections?.list()) || [];
@@ -488,6 +483,7 @@ export function setup(ctx) {
     }
   }
 
+  // 1) Spindle Connections API 폴링 감지
   async function watchConnectionChange() {
     if (isApplying) return;
     try {
@@ -510,6 +506,39 @@ export function setup(ctx) {
       await applyRuleForModel(active?.name || "선택 모델", rule);
     } catch (_) {}
   }
+
+  // 2) 하단 툴바 연결 목록 팝업에서 사용자가 프로필 카드를 직접 터치했을 때 즉시 감지
+  const onDocumentPointerDown = async (e) => {
+    if (isApplying) return;
+    const target = e.target;
+    if (!target || target.closest("#spindle-ml-overlay, #spindle-ml-btn, #spindle-ps-overlay")) return;
+
+    const map = loadMap();
+    const entries = Object.entries(map);
+    if (entries.length === 0) return;
+
+    // 클릭된 카드 주변 텍스트 확인 (예: "gemini 4 argon" + "openrouter / google/gemini-4-argon")
+    let box = target;
+    for (let i = 0; i < 5 && box && box !== document.body; i++) {
+      const txt = norm(box.innerText || box.textContent || "");
+      if (txt.includes("openrouter") || txt.includes("google") || txt.includes("anthropic") || txt.includes("openai")) {
+        const profiles = (await ctx.connections?.list().catch(() => [])) || [];
+        for (const [profId, rule] of entries) {
+          const p = profiles.find((x) => x.id === profId);
+          if (!p) continue;
+          if (txt.includes(norm(p.name)) && txt.includes(norm(p.model))) {
+            lastProfileId = profId;
+            setTimeout(() => {
+              void applyRuleForModel(p.name, rule);
+            }, 350);
+            return;
+          }
+        }
+        break;
+      }
+      box = box.parentElement;
+    }
+  };
 
   function injectStyles() {
     if (document.getElementById("spindle-ml-style")) return;
@@ -628,7 +657,7 @@ export function setup(ctx) {
         </div>
 
         <div style="font-size:12px; color:#9ca3af; line-height:1.45;">
-          루미버스 기본 메뉴에서 <b>대화 모델</b>을 바꾸면, 아래에 등록해 둔 <b>프리셋과 요약 모델</b>이 자동으로 함께 바뀝니다.
+          최초 1회 규칙을 저장해 두면, 이후 <b>채팅창 하단 툴바(🔗)에서 대화 모델을 바꾸기만 해도</b> 프리셋과 요약 모델이 자동으로 따라 바뀝니다.
         </div>
 
         <div class="sml-box">
@@ -690,15 +719,8 @@ export function setup(ctx) {
             <span style="font-weight:700; color:#ddd6fe;">${pObj?.name || profId.slice(0, 8)}</span>
             <span style="font-size:11px; color:#9ca3af;">프리셋: ${rule.presetName || "변경안함"} · 요약: ${sObj?.name || "변경안함"}</span>
           </div>
-          <div style="display:flex; gap:6px; flex-shrink:0;">
-            <button type="button" class="sml-run-now" style="border:none; background:rgba(139,92,246,0.25); color:#ddd6fe; border-radius:6px; padding:4px 8px; font-size:11px; font-weight:700; cursor:pointer;">실행</button>
-            <button type="button" class="sml-del-rule" style="border:none; background:rgba(255,255,255,0.08); color:#9ca3af; border-radius:6px; padding:4px 7px; font-size:11px; cursor:pointer;">✕</button>
-          </div>
+          <button type="button" class="sml-del-rule" style="border:none; background:rgba(255,255,255,0.08); color:#9ca3af; border-radius:6px; padding:4px 8px; font-size:11px; cursor:pointer; flex-shrink:0;">✕</button>
         `;
-        row.querySelector(".sml-run-now").addEventListener("click", async () => {
-          overlay.style.display = "none";
-          await applyRuleForModel(pObj?.name || "선택 모델", rule);
-        });
         row.querySelector(".sml-del-rule").addEventListener("click", () => {
           const cur = loadMap();
           delete cur[profId];
@@ -734,7 +756,7 @@ export function setup(ctx) {
 
     overlay._refresh = async () => {
       const profiles = (await ctx.connections?.list()) || [];
-      const active = await ctx.connections?.getActive?.();
+      const active = await ctx.connections?.getActive?.().catch(() => null);
 
       const buildOptions = (selectedId, emptyLabel) => {
         let html = `<option value="">${emptyLabel}</option>`;
@@ -822,7 +844,7 @@ export function setup(ctx) {
     const btn = document.createElement("button");
     btn.id = "spindle-ml-btn";
     btn.type = "button";
-    btn.title = "연결 모델별 프리셋·요약 연동 설정";
+    btn.title = "연결 모델별 프리셋·요약 연동 규칙 설정";
     btn.style.color = iconColor;
     btn.innerHTML = `
       <svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24"
@@ -851,12 +873,14 @@ export function setup(ctx) {
     void watchConnectionChange();
   }, 500);
 
+  document.addEventListener("pointerdown", onDocumentPointerDown, true);
   injectIntoTopHeader();
   observer.observe(document.body, { childList: true, subtree: true });
 
   window.__spindleModelLinkerCleanup = () => {
     clearTimeout(timer);
     clearInterval(pollTimer);
+    document.removeEventListener("pointerdown", onDocumentPointerDown, true);
     observer.disconnect();
     document.getElementById("spindle-ml-btn")?.remove();
     document.getElementById("spindle-ml-overlay")?.remove();
